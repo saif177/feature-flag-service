@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"time"
 )
 
 // Server is the HTTP API over a set of environments. Routes:
@@ -17,6 +18,10 @@ import (
 //	DELETE /v1/envs/{env}/flags/{key}              delete a flag
 //	POST   /v1/envs/{env}/flags/{key}/evaluate     evaluate for a user context
 //	GET    /v1/envs/{env}/audit                    change history (?key=&actor=&limit=)
+//	GET    /v1/envs/{env}/schedules[?status=]      list scheduled flag changes
+//	POST   /v1/envs/{env}/schedules                schedule {key, at, enabled?, rollout?}
+//	GET    /v1/envs/{env}/schedules/{id}           get one scheduled change
+//	DELETE /v1/envs/{env}/schedules/{id}           cancel a pending change
 //	GET    /v1/envs/{env}/webhooks                 list webhooks for an env
 //	POST   /v1/envs/{env}/webhooks                 register {url, events?, secret?, all_envs?}
 //	DELETE /v1/envs/{env}/webhooks/{id}            remove a webhook
@@ -30,7 +35,12 @@ type Server struct {
 	mux     *http.ServeMux
 	audit   *AuditLog
 	hooks   *Webhooks
+	sched   *Scheduler
 }
+
+// Scheduler returns the scheduled-change runner. Start it with
+// Scheduler().Run(ctx, interval), or drive it manually with RunDue in tests.
+func (s *Server) Scheduler() *Scheduler { return s.sched }
 
 // Webhooks returns the webhook registry/dispatcher. Call Close on it when
 // shutting down to flush pending deliveries.
@@ -55,6 +65,7 @@ func NewServer(envs *Environments) *Server {
 // ErrUnknownEnvironment for names it doesn't know.
 func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
 	s := &Server{resolve: resolve, mux: http.NewServeMux(), audit: NewAuditLog(0), hooks: NewWebhooks(WebhookOptions{})}
+	s.sched = NewScheduler(s.applyScheduled)
 	s.mux.HandleFunc("GET /v1/envs/{env}/flags", s.handle(s.list))
 	s.mux.HandleFunc("POST /v1/envs/{env}/flags", s.handle(s.create))
 	s.mux.HandleFunc("GET /v1/envs/{env}/flags/{key}", s.handle(s.get))
@@ -62,6 +73,10 @@ func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
 	s.mux.HandleFunc("DELETE /v1/envs/{env}/flags/{key}", s.handle(s.remove))
 	s.mux.HandleFunc("POST /v1/envs/{env}/flags/{key}/evaluate", s.handle(s.evaluate))
 	s.mux.HandleFunc("GET /v1/envs/{env}/audit", s.handle(s.auditList))
+	s.mux.HandleFunc("GET /v1/envs/{env}/schedules", s.handle(s.scheduleList))
+	s.mux.HandleFunc("POST /v1/envs/{env}/schedules", s.handle(s.scheduleCreate))
+	s.mux.HandleFunc("GET /v1/envs/{env}/schedules/{id}", s.handle(s.scheduleGet))
+	s.mux.HandleFunc("DELETE /v1/envs/{env}/schedules/{id}", s.handle(s.scheduleCancel))
 	s.mux.HandleFunc("GET /v1/envs/{env}/webhooks", s.handle(s.webhookList))
 	s.mux.HandleFunc("POST /v1/envs/{env}/webhooks", s.handle(s.webhookCreate))
 	s.mux.HandleFunc("DELETE /v1/envs/{env}/webhooks/{id}", s.handle(s.webhookDelete))
@@ -150,9 +165,9 @@ func writeError(w http.ResponseWriter, err error) {
 		status = ae.status
 	case errors.Is(err, ErrNotFound), errors.Is(err, ErrUnknownEnvironment):
 		status = http.StatusNotFound
-	case errors.Is(err, ErrAlreadyExists):
+	case errors.Is(err, ErrAlreadyExists), errors.Is(err, ErrNotPending):
 		status = http.StatusConflict
-	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidWebhook):
+	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidWebhook), errors.Is(err, ErrInvalidSchedule):
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -372,5 +387,89 @@ func (s *Server) auditList(w http.ResponseWriter, r *http.Request, _ FlagStore) 
 		q.Limit = n
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": s.audit.Query(q)})
+	return nil
+}
+
+type scheduleRequest struct {
+	Key     string `json:"key"`
+	At      string `json:"at"` // RFC 3339
+	Enabled *bool  `json:"enabled"`
+	Rollout *int   `json:"rollout"`
+}
+
+func (s *Server) scheduleCreate(w http.ResponseWriter, r *http.Request, st FlagStore) error {
+	var req scheduleRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339, req.At)
+	if err != nil {
+		return &apiError{http.StatusBadRequest, "at must be an RFC 3339 timestamp"}
+	}
+	if _, err := st.Get(req.Key); err != nil {
+		return err
+	}
+	c, err := s.sched.Add(ScheduledChange{
+		Env: r.PathValue("env"), Key: req.Key, At: at,
+		Enabled: req.Enabled, Rollout: req.Rollout, CreatedBy: ActorFrom(r.Context()),
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, c)
+	return nil
+}
+
+func (s *Server) scheduleList(w http.ResponseWriter, r *http.Request, _ FlagStore) error {
+	writeJSON(w, http.StatusOK, map[string]any{"schedules": s.sched.List(r.PathValue("env"), r.URL.Query().Get("status"))})
+	return nil
+}
+
+func (s *Server) scheduleGet(w http.ResponseWriter, r *http.Request, _ FlagStore) error {
+	c, err := s.sched.Get(r.PathValue("env"), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, c)
+	return nil
+}
+
+func (s *Server) scheduleCancel(w http.ResponseWriter, r *http.Request, _ FlagStore) error {
+	c, err := s.sched.Cancel(r.PathValue("env"), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, c)
+	return nil
+}
+
+// applyScheduled performs a due scheduled change against its environment's
+// store, recording it in the audit log (actor "scheduler:<creator>") and
+// dispatching webhooks like any API-made change.
+func (s *Server) applyScheduled(c ScheduledChange) error {
+	st, err := s.resolve(c.Env)
+	if err != nil {
+		return err
+	}
+	before, err := st.Get(c.Key)
+	if err != nil {
+		return err
+	}
+	if c.Enabled != nil {
+		if err := st.Set(c.Key, *c.Enabled); err != nil {
+			return err
+		}
+	}
+	if c.Rollout != nil {
+		if err := st.SetRollout(c.Key, *c.Rollout); err != nil {
+			return err
+		}
+	}
+	var after *Flag
+	if f, err := st.Get(c.Key); err == nil {
+		after = &f
+	}
+	e := s.audit.Record("scheduler:"+c.CreatedBy, c.Env, c.Key, ActionUpdate, &before, after)
+	s.hooks.Dispatch(e)
 	return nil
 }

@@ -15,6 +15,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Webhooks: register URLs at `/v1/envs/{env}/webhooks` to get signed (HMAC-SHA256) `flag.changed` POSTs on every change, with async delivery and retries
 - Caching: `NewCachedStore(store, ttl)` wraps any `FlagStore` with a read-through cache, invalidated on writes; the server enables it via `-cache-ttl`
 - Client SDK: `client.New(...)` + `Enabled(ctx, key, EvalContext{...}, default)` evaluates over HTTP with a local TTL cache and stale-on-error fallback
+- Scheduled changes: `POST /v1/envs/{env}/schedules {key, at, enabled?, rollout?}` flips a flag at a future time; list/get/cancel while pending, audited as `scheduler:<creator>`
 
 ## Usage
 
@@ -49,7 +50,7 @@ curl -X POST localhost:8080/v1/envs/dev/flags -d '{"key":"new-checkout","enabled
 curl -X POST localhost:8080/v1/envs/dev/flags/new-checkout/evaluate -d '{"user_id":"u1"}'
 ```
 
-Routes: `GET/POST /v1/envs/{env}/flags`, `GET/PATCH/DELETE /v1/envs/{env}/flags/{key}`, `POST /v1/envs/{env}/flags/{key}/evaluate`, `GET /v1/envs/{env}/audit` (optional `key`, `actor`, `limit` filters; newest first).
+Routes: `GET/POST /v1/envs/{env}/flags`, `GET/PATCH/DELETE /v1/envs/{env}/flags/{key}`, `POST /v1/envs/{env}/flags/{key}/evaluate`, `GET/POST /v1/envs/{env}/schedules`, `GET/DELETE /v1/envs/{env}/schedules/{id}`, `GET /v1/envs/{env}/audit` (optional `key`, `actor`, `limit` filters; newest first).
 
 ### Auth
 

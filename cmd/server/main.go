@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	cacheTTL := flag.Duration("cache-ttl", 30*time.Second, "TTL for the evaluation cache; 0 caches until a write invalidates, negative disables")
+	schedTick := flag.Duration("schedule-tick", time.Second, "how often to check for due scheduled flag changes")
 	flag.Parse()
 
 	envs := flags.NewEnvironments()
@@ -48,6 +50,9 @@ func main() {
 		})
 	}
 	defer srv.Webhooks().Close()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go srv.Scheduler().Run(ctx, *schedTick)
 	var handler http.Handler = srv
 	if spec := os.Getenv("FLAGS_API_KEYS"); spec != "" {
 		keys, err := flags.ParseAPIKeys(spec)
