@@ -19,6 +19,9 @@ type Flag struct {
 	Enabled bool
 	Rollout int
 	Rules   []Rule
+	// Requires lists prerequisite flag keys: this flag is only on for a
+	// context when every one of them is also on for that context.
+	Requires []string
 }
 
 // Store is a thread-safe in-memory flag store.
@@ -98,10 +101,7 @@ func (s *Store) List() []Flag {
 // evaluate a partial rollout for a specific user.
 func (s *Store) IsEnabled(key string) bool {
 	f, err := s.Get(key)
-	if err != nil {
-		return false
-	}
-	return f.Enabled && f.Rollout >= 100
+	return err == nil && fullyOn(s.Get, f, 0)
 }
 
 // SetRollout sets the percentage (0-100) of users for whom an enabled flag is on.

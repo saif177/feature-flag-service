@@ -23,6 +23,7 @@ type FlagStore interface {
 	SetRollout(key string, percent int) error
 	AddRule(key string, r Rule) error
 	ClearRules(key string) error
+	SetRequires(key string, requires []string) error
 	Evaluate(key string, ctx Context) bool
 	IsEnabledFor(key, userID string) bool
 }
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS flags (
 	key     TEXT PRIMARY KEY,
 	enabled INTEGER NOT NULL,
 	rollout INTEGER NOT NULL DEFAULT 100,
-	rules   TEXT NOT NULL DEFAULT '[]'
+	rules   TEXT NOT NULL DEFAULT '[]',
+	requires TEXT NOT NULL DEFAULT '[]'
 )`
 
 // SQLiteStore is a flag store persisted in a SQLite database.
@@ -59,7 +61,48 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	if err := migrateRequires(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	return &SQLiteStore{db: db}, nil
+}
+
+// migrateRequires adds the requires column to databases created before flag
+// dependencies existed.
+func migrateRequires(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(flags)`)
+	if err != nil {
+		return err
+	}
+	has := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			typ     string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "requires" {
+			has = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if has {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE flags ADD COLUMN requires TEXT NOT NULL DEFAULT '[]'`)
+	return err
 }
 
 // Close releases the underlying database.
@@ -84,8 +127,9 @@ func scanFlag(sc interface{ Scan(...any) error }) (Flag, error) {
 	var (
 		f     Flag
 		rules string
+		reqs  string
 	)
-	if err := sc.Scan(&f.Key, &f.Enabled, &f.Rollout, &rules); err != nil {
+	if err := sc.Scan(&f.Key, &f.Enabled, &f.Rollout, &rules, &reqs); err != nil {
 		return Flag{}, err
 	}
 	if err := json.Unmarshal([]byte(rules), &f.Rules); err != nil {
@@ -94,12 +138,18 @@ func scanFlag(sc interface{ Scan(...any) error }) (Flag, error) {
 	if len(f.Rules) == 0 {
 		f.Rules = nil
 	}
+	if err := json.Unmarshal([]byte(reqs), &f.Requires); err != nil {
+		return Flag{}, fmt.Errorf("decode requires for %q: %w", f.Key, err)
+	}
+	if len(f.Requires) == 0 {
+		f.Requires = nil
+	}
 	return f, nil
 }
 
 // Get returns the flag for key, or ErrNotFound.
 func (s *SQLiteStore) Get(key string) (Flag, error) {
-	f, err := scanFlag(s.db.QueryRow(`SELECT key, enabled, rollout, rules FROM flags WHERE key = ?`, key))
+	f, err := scanFlag(s.db.QueryRow(`SELECT key, enabled, rollout, rules, requires FROM flags WHERE key = ?`, key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Flag{}, ErrNotFound
 	}
@@ -131,7 +181,7 @@ func (s *SQLiteStore) Delete(key string) error {
 
 // List returns all flags ordered by key. On a database error it returns nil.
 func (s *SQLiteStore) List() []Flag {
-	rows, err := s.db.Query(`SELECT key, enabled, rollout, rules FROM flags ORDER BY key`)
+	rows, err := s.db.Query(`SELECT key, enabled, rollout, rules, requires FROM flags ORDER BY key`)
 	if err != nil {
 		return nil
 	}
@@ -150,7 +200,7 @@ func (s *SQLiteStore) List() []Flag {
 // IsEnabled reports whether a flag is fully on for everyone.
 func (s *SQLiteStore) IsEnabled(key string) bool {
 	f, err := s.Get(key)
-	return err == nil && f.Enabled && f.Rollout >= 100
+	return err == nil && fullyOn(s.Get, f, 0)
 }
 
 // SetRollout sets the rollout percentage (0-100).
@@ -196,10 +246,28 @@ func (s *SQLiteStore) Evaluate(key string, ctx Context) bool {
 	if err != nil {
 		return false
 	}
-	return evaluateFlag(f, ctx)
+	return evaluateWithDeps(s.Get, f, ctx)
 }
 
 // IsEnabledFor evaluates a flag for a specific user ID.
 func (s *SQLiteStore) IsEnabledFor(key, userID string) bool {
 	return s.Evaluate(key, Context{UserID: userID})
+}
+
+// SetRequires replaces the flag's prerequisites; see Store.SetRequires.
+func (s *SQLiteStore) SetRequires(key string, requires []string) error {
+	if _, err := s.Get(key); err != nil {
+		return err
+	}
+	if err := validateRequires(s.Get, key, requires); err != nil {
+		return err
+	}
+	if requires == nil {
+		requires = []string{}
+	}
+	b, err := json.Marshal(requires)
+	if err != nil {
+		return err
+	}
+	return s.exec(`UPDATE flags SET requires = ? WHERE key = ?`, string(b), key)
 }

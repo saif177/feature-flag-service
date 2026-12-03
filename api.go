@@ -97,14 +97,15 @@ func (r ruleJSON) rule() Rule {
 }
 
 type flagJSON struct {
-	Key     string     `json:"key"`
-	Enabled bool       `json:"enabled"`
-	Rollout int        `json:"rollout"`
-	Rules   []ruleJSON `json:"rules"`
+	Key      string     `json:"key"`
+	Enabled  bool       `json:"enabled"`
+	Rollout  int        `json:"rollout"`
+	Rules    []ruleJSON `json:"rules"`
+	Requires []string   `json:"requires"`
 }
 
 func toFlagJSON(f Flag) flagJSON {
-	out := flagJSON{Key: f.Key, Enabled: f.Enabled, Rollout: f.Rollout, Rules: []ruleJSON{}}
+	out := flagJSON{Key: f.Key, Enabled: f.Enabled, Rollout: f.Rollout, Rules: []ruleJSON{}, Requires: append([]string{}, f.Requires...)}
 	for _, r := range f.Rules {
 		out.Rules = append(out.Rules, ruleJSON{r.Attribute, r.Operator, r.Values})
 	}
@@ -112,16 +113,18 @@ func toFlagJSON(f Flag) flagJSON {
 }
 
 type createRequest struct {
-	Key     string     `json:"key"`
-	Enabled bool       `json:"enabled"`
-	Rollout *int       `json:"rollout"`
-	Rules   []ruleJSON `json:"rules"`
+	Key      string     `json:"key"`
+	Enabled  bool       `json:"enabled"`
+	Rollout  *int       `json:"rollout"`
+	Rules    []ruleJSON `json:"rules"`
+	Requires []string   `json:"requires"`
 }
 
 type updateRequest struct {
-	Enabled *bool       `json:"enabled"`
-	Rollout *int        `json:"rollout"`
-	Rules   *[]ruleJSON `json:"rules"` // when present, replaces all rules
+	Enabled  *bool       `json:"enabled"`
+	Rollout  *int        `json:"rollout"`
+	Rules    *[]ruleJSON `json:"rules"`    // when present, replaces all rules
+	Requires *[]string   `json:"requires"` // when present, replaces all prerequisites
 }
 
 type evaluateRequest struct {
@@ -167,7 +170,7 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrAlreadyExists), errors.Is(err, ErrNotPending):
 		status = http.StatusConflict
-	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidWebhook), errors.Is(err, ErrInvalidSchedule):
+	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidDependency), errors.Is(err, ErrDependencyCycle), errors.Is(err, ErrInvalidWebhook), errors.Is(err, ErrInvalidSchedule):
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -237,6 +240,13 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, st FlagStore) er
 			return err
 		}
 	}
+	if len(req.Requires) > 0 {
+		if err := st.SetRequires(req.Key, req.Requires); err != nil {
+			// Don't leave a half-configured flag behind.
+			_ = st.Delete(req.Key)
+			return err
+		}
+	}
 	s.recordChange(r, ActionCreate, req.Key, nil, st)
 	return s.respondFlag(w, st, req.Key, http.StatusCreated)
 }
@@ -273,6 +283,11 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, st FlagStore) er
 			return err
 		}
 	}
+	if req.Requires != nil {
+		if err := validateRequires(st.Get, key, *req.Requires); err != nil {
+			return err
+		}
+	}
 	if req.Enabled != nil {
 		if err := st.Set(key, *req.Enabled); err != nil {
 			return err
@@ -291,6 +306,11 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, st FlagStore) er
 			if err := st.AddRule(key, rj.rule()); err != nil {
 				return err
 			}
+		}
+	}
+	if req.Requires != nil {
+		if err := st.SetRequires(key, *req.Requires); err != nil {
+			return err
 		}
 	}
 	s.recordChange(r, ActionUpdate, key, &before, st)

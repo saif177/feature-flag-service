@@ -16,6 +16,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Caching: `NewCachedStore(store, ttl)` wraps any `FlagStore` with a read-through cache, invalidated on writes; the server enables it via `-cache-ttl`
 - Client SDK: `client.New(...)` + `Enabled(ctx, key, EvalContext{...}, default)` evaluates over HTTP with a local TTL cache and stale-on-error fallback
 - Scheduled changes: `POST /v1/envs/{env}/schedules {key, at, enabled?, rollout?}` flips a flag at a future time; list/get/cancel while pending, audited as `scheduler:<creator>`
+- Flag dependencies: `SetRequires(key, []string{"other"})` (or `requires` in the API) makes a flag evaluate on only when its prerequisite flags are on for the same user; cycles and unknown prerequisites are rejected
 
 ## Usage
 

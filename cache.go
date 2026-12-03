@@ -71,6 +71,7 @@ func (c *CachedStore) InvalidateAll() {
 }
 
 func cloneFlag(f Flag) Flag {
+	f.Requires = cloneStrings(f.Requires)
 	if f.Rules != nil {
 		rules := make([]Rule, len(f.Rules))
 		for i, r := range f.Rules {
@@ -141,16 +142,17 @@ func (c *CachedStore) ClearRules(key string) error {
 	return c.write(key, func() error { return c.inner.ClearRules(key) })
 }
 
+func (c *CachedStore) SetRequires(key string, requires []string) error {
+	return c.write(key, func() error { return c.inner.SetRequires(key, requires) })
+}
+
 // List always reads from the backend.
 func (c *CachedStore) List() []Flag { return c.inner.List() }
 
 // IsEnabled reports whether the flag is fully on for everyone.
 func (c *CachedStore) IsEnabled(key string) bool {
 	f, err := c.Get(key)
-	if err != nil {
-		return false
-	}
-	return f.Enabled && f.Rollout >= 100
+	return err == nil && fullyOn(c.Get, f, 0)
 }
 
 // Evaluate evaluates the flag for ctx using the cached definition. Unknown
@@ -160,7 +162,7 @@ func (c *CachedStore) Evaluate(key string, ctx Context) bool {
 	if err != nil {
 		return false
 	}
-	return evaluateFlag(f, ctx)
+	return evaluateWithDeps(c.Get, f, ctx)
 }
 
 func (c *CachedStore) IsEnabledFor(key, userID string) bool {

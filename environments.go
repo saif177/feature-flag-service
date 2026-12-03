@@ -83,6 +83,7 @@ func (e *Environments) Promote(key, from, to string) error {
 // put stores a copy of f, replacing any existing flag with the same key.
 func (s *Store) put(f Flag) {
 	f.Rules = cloneRules(f.Rules)
+	f.Requires = cloneStrings(f.Requires)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

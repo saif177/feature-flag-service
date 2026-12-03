@@ -123,10 +123,10 @@ func (s *Store) ClearRules(key string) error {
 // the percentage rollout is applied to ctx.UserID.
 func (s *Store) Evaluate(key string, ctx Context) bool {
 	f, err := s.Get(key)
-	if err != nil || !f.Enabled {
+	if err != nil {
 		return false
 	}
-	return evaluateFlag(f, ctx)
+	return evaluateWithDeps(s.Get, f, ctx)
 }
 
 // evaluateFlag applies targeting rules then the rollout to an enabled flag.
