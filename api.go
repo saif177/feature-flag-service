@@ -1,11 +1,14 @@
 package flags
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,6 +20,8 @@ import (
 //	PATCH  /v1/envs/{env}/flags/{key}              update enabled/rollout/rules
 //	DELETE /v1/envs/{env}/flags/{key}              delete a flag
 //	POST   /v1/envs/{env}/flags/{key}/evaluate     evaluate for a user context
+//	GET    /v1/envs/{env}/export                   download flags (?format=json|yaml)
+//	POST   /v1/envs/{env}/import                   bulk apply a document (?format=&mode=upsert|create_only&dry_run=)
 //	GET    /v1/envs/{env}/audit                    change history (?key=&actor=&limit=)
 //	GET    /v1/envs/{env}/schedules[?status=]      list scheduled flag changes
 //	POST   /v1/envs/{env}/schedules                schedule {key, at, enabled?, rollout?}
@@ -72,6 +77,8 @@ func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
 	s.mux.HandleFunc("PATCH /v1/envs/{env}/flags/{key}", s.handle(s.update))
 	s.mux.HandleFunc("DELETE /v1/envs/{env}/flags/{key}", s.handle(s.remove))
 	s.mux.HandleFunc("POST /v1/envs/{env}/flags/{key}/evaluate", s.handle(s.evaluate))
+	s.mux.HandleFunc("GET /v1/envs/{env}/export", s.handle(s.export))
+	s.mux.HandleFunc("POST /v1/envs/{env}/import", s.handle(s.importFlags))
 	s.mux.HandleFunc("GET /v1/envs/{env}/audit", s.handle(s.auditList))
 	s.mux.HandleFunc("GET /v1/envs/{env}/schedules", s.handle(s.scheduleList))
 	s.mux.HandleFunc("POST /v1/envs/{env}/schedules", s.handle(s.scheduleCreate))
@@ -170,7 +177,7 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrAlreadyExists), errors.Is(err, ErrNotPending):
 		status = http.StatusConflict
-	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidDependency), errors.Is(err, ErrDependencyCycle), errors.Is(err, ErrInvalidWebhook), errors.Is(err, ErrInvalidSchedule):
+	case errors.Is(err, ErrInvalidPercentage), errors.Is(err, ErrInvalidRule), errors.Is(err, ErrInvalidDependency), errors.Is(err, ErrDependencyCycle), errors.Is(err, ErrInvalidWebhook), errors.Is(err, ErrInvalidSchedule), errors.Is(err, ErrInvalidConfig):
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -492,4 +499,74 @@ func (s *Server) applyScheduled(c ScheduledChange) error {
 	e := s.audit.Record("scheduler:"+c.CreatedBy, c.Env, c.Key, ActionUpdate, &before, after)
 	s.hooks.Dispatch(e)
 	return nil
+}
+
+// export serves the environment's flags as a JSON (default) or YAML document.
+func (s *Server) export(w http.ResponseWriter, r *http.Request, st FlagStore) error {
+	format, err := ParseFormat(r.URL.Query().Get("format"))
+	if err != nil {
+		return &apiError{http.StatusBadRequest, err.Error()}
+	}
+	var buf bytes.Buffer
+	if err := Export(st).Encode(&buf, format); err != nil {
+		return err
+	}
+	if format == FormatYAML {
+		w.Header().Set("Content-Type", "application/yaml")
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-flags.%s"`, r.PathValue("env"), format))
+	_, err = w.Write(buf.Bytes())
+	return err
+}
+
+// importFlags applies an uploaded configuration document. Query parameters:
+// format=json|yaml (default: from Content-Type, else json),
+// mode=upsert|create_only, dry_run=true.
+func (s *Server) importFlags(w http.ResponseWriter, r *http.Request, st FlagStore) error {
+	q := r.URL.Query()
+	fs := q.Get("format")
+	if fs == "" && (strings.Contains(r.Header.Get("Content-Type"), "yaml")) {
+		fs = "yaml"
+	}
+	format, err := ParseFormat(fs)
+	if err != nil {
+		return &apiError{http.StatusBadRequest, err.Error()}
+	}
+	dry, err := strconv.ParseBool(cmpOr(q.Get("dry_run"), "false"))
+	if err != nil {
+		return &apiError{http.StatusBadRequest, "dry_run must be true or false"}
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	cfg, err := DecodeConfig(r.Body, format)
+	if err != nil {
+		return err
+	}
+	before := map[string]Flag{}
+	for _, f := range st.List() {
+		before[f.Key] = f
+	}
+	res, err := Import(st, cfg, ImportOptions{Mode: ImportMode(q.Get("mode")), DryRun: dry})
+	if err != nil {
+		return err
+	}
+	if !dry {
+		for _, k := range res.Created {
+			s.recordChange(r, ActionCreate, k, nil, st)
+		}
+		for _, k := range res.Updated {
+			b := before[k]
+			s.recordChange(r, ActionUpdate, k, &b, st)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+	return nil
+}
+
+func cmpOr(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
 }

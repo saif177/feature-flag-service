@@ -17,6 +17,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Client SDK: `client.New(...)` + `Enabled(ctx, key, EvalContext{...}, default)` evaluates over HTTP with a local TTL cache and stale-on-error fallback
 - Scheduled changes: `POST /v1/envs/{env}/schedules {key, at, enabled?, rollout?}` flips a flag at a future time; list/get/cancel while pending, audited as `scheduler:<creator>`
 - Flag dependencies: `SetRequires(key, []string{"other"})` (or `requires` in the API) makes a flag evaluate on only when its prerequisite flags are on for the same user; cycles and unknown prerequisites are rejected
+- Bulk import/export: `GET /v1/envs/{env}/export?format=yaml` downloads an environment's flags; `POST .../import?mode=upsert|create_only&dry_run=true` applies a JSON/YAML document atomically (validated up front, dependencies in any order)
 
 ## Usage
 
