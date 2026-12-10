@@ -18,6 +18,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Scheduled changes: `POST /v1/envs/{env}/schedules {key, at, enabled?, rollout?}` flips a flag at a future time; list/get/cancel while pending, audited as `scheduler:<creator>`
 - Flag dependencies: `SetRequires(key, []string{"other"})` (or `requires` in the API) makes a flag evaluate on only when its prerequisite flags are on for the same user; cycles and unknown prerequisites are rejected
 - Bulk import/export: `GET /v1/envs/{env}/export?format=yaml` downloads an environment's flags; `POST .../import?mode=upsert|create_only&dry_run=true` applies a JSON/YAML document atomically (validated up front, dependencies in any order)
+- Admin dashboard: open `/admin` in a browser to list, create, toggle, set rollout on and delete flags per environment (enter your API key if auth is enabled)
 
 ## Usage
 

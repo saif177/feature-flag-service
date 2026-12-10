@@ -87,6 +87,8 @@ func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
 	s.mux.HandleFunc("GET /v1/envs/{env}/webhooks", s.handle(s.webhookList))
 	s.mux.HandleFunc("POST /v1/envs/{env}/webhooks", s.handle(s.webhookCreate))
 	s.mux.HandleFunc("DELETE /v1/envs/{env}/webhooks/{id}", s.handle(s.webhookDelete))
+	s.mux.HandleFunc("GET "+adminPath, s.adminPage)
+	s.mux.HandleFunc("GET "+adminPath+"/", s.adminPage)
 	return s
 }
 

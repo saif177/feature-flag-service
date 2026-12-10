@@ -115,6 +115,10 @@ func requiredScope(r *http.Request) Scope {
 // the key's scope is too weak for the request.
 func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAdminPage(r) { // static shell with no data; its API calls are authenticated
+			next.ServeHTTP(w, r)
+			return
+		}
 		name, scope, ok := a.Lookup(tokenFromRequest(r))
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="feature-flag-service"`)
