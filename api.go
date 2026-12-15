@@ -41,6 +41,7 @@ type Server struct {
 	audit   *AuditLog
 	hooks   *Webhooks
 	sched   *Scheduler
+	metrics *Metrics
 }
 
 // Scheduler returns the scheduled-change runner. Start it with
@@ -69,7 +70,7 @@ func NewServer(envs *Environments) *Server {
 // allowing any FlagStore backend (e.g. SQLiteStore). resolve must return
 // ErrUnknownEnvironment for names it doesn't know.
 func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
-	s := &Server{resolve: resolve, mux: http.NewServeMux(), audit: NewAuditLog(0), hooks: NewWebhooks(WebhookOptions{})}
+	s := &Server{resolve: resolve, mux: http.NewServeMux(), audit: NewAuditLog(0), hooks: NewWebhooks(WebhookOptions{}), metrics: NewMetrics()}
 	s.sched = NewScheduler(s.applyScheduled)
 	s.mux.HandleFunc("GET /v1/envs/{env}/flags", s.handle(s.list))
 	s.mux.HandleFunc("POST /v1/envs/{env}/flags", s.handle(s.create))
@@ -87,6 +88,9 @@ func NewServerFunc(resolve func(env string) (FlagStore, error)) *Server {
 	s.mux.HandleFunc("GET /v1/envs/{env}/webhooks", s.handle(s.webhookList))
 	s.mux.HandleFunc("POST /v1/envs/{env}/webhooks", s.handle(s.webhookCreate))
 	s.mux.HandleFunc("DELETE /v1/envs/{env}/webhooks/{id}", s.handle(s.webhookDelete))
+	s.mux.HandleFunc("GET /v1/envs/{env}/metrics", s.handle(s.metricsList))
+	s.mux.HandleFunc("DELETE /v1/envs/{env}/metrics", s.handle(s.metricsReset))
+	s.mux.HandleFunc("GET /metrics", s.prometheus)
 	s.mux.HandleFunc("GET "+adminPath, s.adminPage)
 	s.mux.HandleFunc("GET "+adminPath+"/", s.adminPage)
 	return s
@@ -350,6 +354,7 @@ func (s *Server) evaluate(w http.ResponseWriter, r *http.Request, st FlagStore) 
 		return err
 	}
 	on := st.Evaluate(key, Context{UserID: req.UserID, Attributes: req.Attributes})
+	s.metrics.RecordEvaluation(r.PathValue("env"), key, on)
 	writeJSON(w, http.StatusOK, map[string]any{"key": key, "enabled": on})
 	return nil
 }
