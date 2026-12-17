@@ -6,6 +6,9 @@
 //	FLAGS_API_KEYS="ci:read:abc123,admin:write:s3cret"
 //
 // Clients send the key as "Authorization: Bearer <key>" or "X-API-Key: <key>".
+// Storage is in-memory by default; -store=postgres -postgres-dsn=... (or
+// FLAGS_POSTGRES_DSN) persists each environment in its own Postgres schema.
+//
 // If unset, the API is open (suitable for local development only).
 package main
 
@@ -25,30 +28,59 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	cacheTTL := flag.Duration("cache-ttl", 30*time.Second, "TTL for the evaluation cache; 0 caches until a write invalidates, negative disables")
 	schedTick := flag.Duration("schedule-tick", time.Second, "how often to check for due scheduled flag changes")
+	pgStores := map[string]*flags.PostgresStore{}
+	storage := flag.String("store", "memory", `storage backend: "memory" or "postgres"`)
+	pgDSN := flag.String("postgres-dsn", os.Getenv("FLAGS_POSTGRES_DSN"), "Postgres connection string (or FLAGS_POSTGRES_DSN); each environment gets its own schema")
 	flag.Parse()
 
 	envs := flags.NewEnvironments()
-	var srv *flags.Server
-	if *cacheTTL < 0 {
-		srv = flags.NewServer(envs)
-	} else {
-		var mu sync.Mutex
-		cached := map[string]flags.FlagStore{}
-		srv = flags.NewServerFunc(func(name string) (flags.FlagStore, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if c, ok := cached[name]; ok {
-				return c, nil
-			}
-			st, err := envs.Env(name)
+	// open returns the (uncached) store for an environment.
+	open := func(name string) (flags.FlagStore, error) { return envs.Env(name) }
+	switch *storage {
+	case "memory":
+	case "postgres":
+		if *pgDSN == "" {
+			log.Fatal("-store=postgres requires -postgres-dsn or FLAGS_POSTGRES_DSN")
+		}
+		known := map[string]bool{}
+		for _, n := range envs.Names() {
+			st, err := flags.OpenPostgres(*pgDSN, n)
 			if err != nil {
-				return nil, err
+				log.Fatalf("postgres env %q: %v", n, err)
 			}
-			c := flags.NewCachedStore(st, *cacheTTL)
-			cached[name] = c
-			return c, nil
-		})
+			defer st.Close()
+			pgStores[n] = st
+			known[n] = true
+		}
+		open = func(name string) (flags.FlagStore, error) {
+			if st, ok := pgStores[name]; ok {
+				return st, nil
+			}
+			return nil, flags.ErrUnknownEnvironment
+		}
+		log.Printf("using Postgres storage (%d environments)", len(known))
+	default:
+		log.Fatalf("unknown -store %q (want memory or postgres)", *storage)
 	}
+
+	var mu sync.Mutex
+	cached := map[string]flags.FlagStore{}
+	srv := flags.NewServerFunc(func(name string) (flags.FlagStore, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if c, ok := cached[name]; ok {
+			return c, nil
+		}
+		st, err := open(name)
+		if err != nil {
+			return nil, err
+		}
+		if *cacheTTL >= 0 {
+			st = flags.NewCachedStore(st, *cacheTTL)
+		}
+		cached[name] = st
+		return st, nil
+	})
 	defer srv.Webhooks().Close()
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()

@@ -13,11 +13,15 @@ func backends(t *testing.T) map[string]FlagStore {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sq.Close() })
-	return map[string]FlagStore{
+	m := map[string]FlagStore{
 		"memory": NewStore(),
 		"sqlite": sq,
 		"cached": NewCachedStore(NewStore(), 0),
 	}
+	if pg := newPostgres(t); pg != nil { // only when FLAGS_TEST_POSTGRES_DSN is set
+		m["postgres"] = pg
+	}
+	return m
 }
 
 func TestDependencyEvaluation(t *testing.T) {

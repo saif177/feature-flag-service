@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver
 )
@@ -31,6 +32,7 @@ type FlagStore interface {
 var (
 	_ FlagStore = (*Store)(nil)
 	_ FlagStore = (*SQLiteStore)(nil)
+	_ FlagStore = (*PostgresStore)(nil)
 )
 
 const schema = `
@@ -42,9 +44,34 @@ CREATE TABLE IF NOT EXISTS flags (
 	requires TEXT NOT NULL DEFAULT '[]'
 )`
 
+// sqlStore holds the SQL logic shared by the SQLite and Postgres backends.
+// The only dialect difference handled here is the placeholder style.
+type sqlStore struct {
+	db *sql.DB
+	pg bool // use $1, $2 placeholders instead of ?
+}
+
+// q rewrites ? placeholders to $n for Postgres.
+func (s *sqlStore) q(query string) string {
+	if !s.pg {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, c := range query {
+		if c == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+			continue
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
 // SQLiteStore is a flag store persisted in a SQLite database.
 type SQLiteStore struct {
-	db *sql.DB
+	sqlStore
 }
 
 // OpenSQLite opens (creating if needed) the SQLite database at path and
@@ -65,7 +92,7 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
-	return &SQLiteStore{db: db}, nil
+	return &SQLiteStore{sqlStore{db: db}}, nil
 }
 
 // migrateRequires adds the requires column to databases created before flag
@@ -106,12 +133,12 @@ func migrateRequires(db *sql.DB) error {
 }
 
 // Close releases the underlying database.
-func (s *SQLiteStore) Close() error { return s.db.Close() }
+func (s *sqlStore) Close() error { return s.db.Close() }
 
 // Create adds a new flag with a 100% rollout.
-func (s *SQLiteStore) Create(key string, enabled bool) error {
-	res, err := s.db.Exec(`INSERT INTO flags (key, enabled, rollout, rules) VALUES (?, ?, 100, '[]')
-		ON CONFLICT(key) DO NOTHING`, key, enabled)
+func (s *sqlStore) Create(key string, enabled bool) error {
+	res, err := s.db.Exec(s.q(`INSERT INTO flags (key, enabled, rollout, rules) VALUES (?, ?, 100, '[]')
+		ON CONFLICT(key) DO NOTHING`), key, enabled)
 	if err != nil {
 		return err
 	}
@@ -148,16 +175,16 @@ func scanFlag(sc interface{ Scan(...any) error }) (Flag, error) {
 }
 
 // Get returns the flag for key, or ErrNotFound.
-func (s *SQLiteStore) Get(key string) (Flag, error) {
-	f, err := scanFlag(s.db.QueryRow(`SELECT key, enabled, rollout, rules, requires FROM flags WHERE key = ?`, key))
+func (s *sqlStore) Get(key string) (Flag, error) {
+	f, err := scanFlag(s.db.QueryRow(s.q(`SELECT key, enabled, rollout, rules, requires FROM flags WHERE key = ?`), key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Flag{}, ErrNotFound
 	}
 	return f, err
 }
 
-func (s *SQLiteStore) exec(query string, args ...any) error {
-	res, err := s.db.Exec(query, args...)
+func (s *sqlStore) exec(query string, args ...any) error {
+	res, err := s.db.Exec(s.q(query), args...)
 	if err != nil {
 		return err
 	}
@@ -170,18 +197,18 @@ func (s *SQLiteStore) exec(query string, args ...any) error {
 }
 
 // Set updates whether a flag is enabled.
-func (s *SQLiteStore) Set(key string, enabled bool) error {
+func (s *sqlStore) Set(key string, enabled bool) error {
 	return s.exec(`UPDATE flags SET enabled = ? WHERE key = ?`, enabled, key)
 }
 
 // Delete removes a flag.
-func (s *SQLiteStore) Delete(key string) error {
+func (s *sqlStore) Delete(key string) error {
 	return s.exec(`DELETE FROM flags WHERE key = ?`, key)
 }
 
 // List returns all flags ordered by key. On a database error it returns nil.
-func (s *SQLiteStore) List() []Flag {
-	rows, err := s.db.Query(`SELECT key, enabled, rollout, rules, requires FROM flags ORDER BY key`)
+func (s *sqlStore) List() []Flag {
+	rows, err := s.db.Query(s.q(`SELECT key, enabled, rollout, rules, requires FROM flags ORDER BY key`))
 	if err != nil {
 		return nil
 	}
@@ -198,38 +225,61 @@ func (s *SQLiteStore) List() []Flag {
 }
 
 // IsEnabled reports whether a flag is fully on for everyone.
-func (s *SQLiteStore) IsEnabled(key string) bool {
+func (s *sqlStore) IsEnabled(key string) bool {
 	f, err := s.Get(key)
 	return err == nil && fullyOn(s.Get, f, 0)
 }
 
 // SetRollout sets the rollout percentage (0-100).
-func (s *SQLiteStore) SetRollout(key string, percent int) error {
+func (s *sqlStore) SetRollout(key string, percent int) error {
 	if percent < 0 || percent > 100 {
 		return ErrInvalidPercentage
 	}
 	return s.exec(`UPDATE flags SET rollout = ? WHERE key = ?`, percent, key)
 }
 
-// AddRule appends a targeting rule to a flag.
-func (s *SQLiteStore) AddRule(key string, r Rule) error {
+// AddRule appends a targeting rule to a flag. The read-modify-write runs in a
+// transaction (with a row lock on Postgres) so concurrent adds aren't lost.
+func (s *sqlStore) AddRule(key string, r Rule) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
-	f, err := s.Get(key)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	rules := append(cloneRules(f.Rules), Rule{Attribute: r.Attribute, Operator: r.Operator, Values: append([]string(nil), r.Values...)})
-	return s.saveRules(key, rules)
+	defer tx.Rollback()
+	query := `SELECT rules FROM flags WHERE key = ?`
+	if s.pg {
+		query += ` FOR UPDATE`
+	}
+	var raw string
+	if err := tx.QueryRow(s.q(query), key).Scan(&raw); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var rules []Rule
+	if err := json.Unmarshal([]byte(raw), &rules); err != nil {
+		return fmt.Errorf("decode rules for %q: %w", key, err)
+	}
+	rules = append(rules, Rule{Attribute: r.Attribute, Operator: r.Operator, Values: append([]string(nil), r.Values...)})
+	b, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(s.q(`UPDATE flags SET rules = ? WHERE key = ?`), string(b), key); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ClearRules removes all targeting rules from a flag.
-func (s *SQLiteStore) ClearRules(key string) error {
+func (s *sqlStore) ClearRules(key string) error {
 	return s.saveRules(key, nil)
 }
 
-func (s *SQLiteStore) saveRules(key string, rules []Rule) error {
+func (s *sqlStore) saveRules(key string, rules []Rule) error {
 	if rules == nil {
 		rules = []Rule{}
 	}
@@ -241,7 +291,7 @@ func (s *SQLiteStore) saveRules(key string, rules []Rule) error {
 }
 
 // Evaluate decides whether a flag is on for ctx; see Store.Evaluate.
-func (s *SQLiteStore) Evaluate(key string, ctx Context) bool {
+func (s *sqlStore) Evaluate(key string, ctx Context) bool {
 	f, err := s.Get(key)
 	if err != nil {
 		return false
@@ -250,12 +300,12 @@ func (s *SQLiteStore) Evaluate(key string, ctx Context) bool {
 }
 
 // IsEnabledFor evaluates a flag for a specific user ID.
-func (s *SQLiteStore) IsEnabledFor(key, userID string) bool {
+func (s *sqlStore) IsEnabledFor(key, userID string) bool {
 	return s.Evaluate(key, Context{UserID: userID})
 }
 
 // SetRequires replaces the flag's prerequisites; see Store.SetRequires.
-func (s *SQLiteStore) SetRequires(key string, requires []string) error {
+func (s *sqlStore) SetRequires(key string, requires []string) error {
 	if _, err := s.Get(key); err != nil {
 		return err
 	}
