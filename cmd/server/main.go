@@ -9,6 +9,10 @@
 // Storage is in-memory by default; -store=postgres -postgres-dsn=... (or
 // FLAGS_POSTGRES_DSN) persists each environment in its own Postgres schema.
 //
+// Rate limiting is off by default; -rate-limit=50 -rate-burst=100 allows each
+// API key (or client IP, when auth is off) 50 req/s with bursts of 100, after
+// which the API answers 429 with Retry-After.
+//
 // If unset, the API is open (suitable for local development only).
 package main
 
@@ -31,6 +35,8 @@ func main() {
 	pgStores := map[string]*flags.PostgresStore{}
 	storage := flag.String("store", "memory", `storage backend: "memory" or "postgres"`)
 	pgDSN := flag.String("postgres-dsn", os.Getenv("FLAGS_POSTGRES_DSN"), "Postgres connection string (or FLAGS_POSTGRES_DSN); each environment gets its own schema")
+	rateLimit := flag.Float64("rate-limit", 0, "per-client sustained requests/second (per API key, or per IP when auth is off); 0 disables")
+	rateBurst := flag.Int("rate-burst", 0, "per-client burst size (default: max(1, 2x -rate-limit))")
 	flag.Parse()
 
 	envs := flags.NewEnvironments()
@@ -86,6 +92,14 @@ func main() {
 	defer stop()
 	go srv.Scheduler().Run(ctx, *schedTick)
 	var handler http.Handler = srv
+	if *rateLimit > 0 {
+		burst := *rateBurst
+		if burst <= 0 {
+			burst = max(1, int(2**rateLimit))
+		}
+		handler = flags.NewRateLimiter(*rateLimit, burst).Middleware(handler)
+		log.Printf("rate limiting enabled (%.4g req/s, burst %d per client)", *rateLimit, burst)
+	}
 	if spec := os.Getenv("FLAGS_API_KEYS"); spec != "" {
 		keys, err := flags.ParseAPIKeys(spec)
 		if err != nil {

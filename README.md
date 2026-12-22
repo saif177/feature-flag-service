@@ -21,6 +21,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Postgres backend: `OpenPostgres(dsn, schema)` returns a `PostgresStore` (same `FlagStore` API); run the server with `-store postgres -postgres-dsn ...` and each environment gets its own schema. Tests: set `FLAGS_TEST_POSTGRES_DSN` to run the Postgres integration tests
 - Admin dashboard: open `/admin` in a browser to list, create, toggle, set rollout on and delete flags per environment (enter your API key if auth is enabled)
 - Metrics: per-flag evaluation counts (enabled/disabled) at `GET /v1/envs/{env}/metrics` (JSON, `DELETE` to reset) and Prometheus-format `GET /metrics`
+- Rate limiting: per-client token bucket (`NewRateLimiter(rate, burst).Middleware`), keyed by API key name (or client IP when auth is off); over-budget requests get `429` + `Retry-After`, and every response carries `X-RateLimit-Limit`/`-Remaining`. Enable with `-rate-limit` / `-rate-burst`
 
 ## Usage
 
