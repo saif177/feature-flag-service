@@ -22,6 +22,7 @@ A backend feature-flag / remote-config service, built incrementally as a daily p
 - Admin dashboard: open `/admin` in a browser to list, create, toggle, set rollout on and delete flags per environment (enter your API key if auth is enabled)
 - Metrics: per-flag evaluation counts (enabled/disabled) at `GET /v1/envs/{env}/metrics` (JSON, `DELETE` to reset) and Prometheus-format `GET /metrics`
 - Rate limiting: per-client token bucket (`NewRateLimiter(rate, burst).Middleware`), keyed by API key name (or client IP when auth is off); over-budget requests get `429` + `Retry-After`, and every response carries `X-RateLimit-Limit`/`-Remaining`. Enable with `-rate-limit` / `-rate-burst`
+- Load testing: `go run ./cmd/loadtest` drives the evaluate endpoint (in-process server by default, or `-url` for a deployment) and reports throughput and p50/p90/p99 latency; Go benchmarks cover the evaluation hot paths (see [Benchmarks](#benchmarks))
 
 ## Usage
 
@@ -66,6 +67,44 @@ curl -H "Authorization: Bearer s3cret" localhost:8080/v1/envs/dev/flags
 ```
 
 `read` keys can list/get/evaluate; `write` keys can also create/update/delete. Missing or invalid keys get 401, insufficient scope 403.
+
+## Benchmarks
+
+Numbers below are from a 4-vCPU Intel Xeon @ 2.3 GHz cloud VM (Go 1.27, linux/amd64) and are indicative only — rerun on your own hardware.
+
+### Evaluation hot paths
+
+```
+go test -run '^$' -bench . -benchmem
+```
+
+| Benchmark | ns/op | allocs/op | Notes |
+|---|---:|---:|---|
+| `EvaluateMemory` | 158 | 1 | single goroutine, 100 flags, 50% rollout, 1/3 with a rule |
+| `EvaluateMemoryParallel` | 123 | 1 | 4 goroutines (RWMutex read path) |
+| `EvaluateCachedParallel` | 363 | 1 | `CachedStore` over memory, 4 goroutines |
+| `EvaluateSQLite` | 20,479 | 38 | uncached SQLite read per evaluation |
+| `EvaluateSQLiteCached` | 283 | 1 | `CachedStore` over SQLite — ~72x faster |
+| `EvaluateEndpoint` | 6,242 | 44 | full HTTP handler (routing, JSON, metrics), no network, 4 goroutines |
+
+Takeaways: the cache is what makes a database backend viable for reads (20 µs → 0.3 µs). In front of the in-memory store it adds overhead (its lock and key copy cost more than a map read), so it only pays off for SQLite/Postgres.
+
+### End-to-end load test
+
+```
+go run ./cmd/loadtest -d 10s -c 32                 # in-process server, cache on
+go run ./cmd/loadtest -d 10s -c 32 -cache-ttl -1s  # cache disabled
+go run ./cmd/loadtest -url http://host:8080 -env dev -api-key KEY -seed -c 64 -d 30s
+```
+
+The load generator and server share the same 4 vCPUs over loopback, so absolute throughput is conservative; a 5 s run with 32 workers, 20 flags and 1,000 users (mix of plain, 50% rollout and rule-targeted flags) gave:
+
+| Config | Throughput | p50 | p90 | p99 | Errors |
+|---|---:|---:|---:|---:|---:|
+| cache on | ~62,000 req/s | 361 µs | 1.02 ms | 2.43 ms | 0 |
+| cache off (memory store) | ~63,700 req/s | 357 µs | 0.99 ms | 2.31 ms | 0 |
+
+With the in-memory store the two are indistinguishable — HTTP and JSON handling dominate (~6 µs per request vs. ~0.15 µs per evaluation). `loadtest` exits non-zero if any request fails.
 
 ## Run the demo
 
